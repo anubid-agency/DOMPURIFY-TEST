@@ -1,0 +1,96 @@
+name: Generate ZIP Archive (Runner Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_name:
+        description: "Output base file name (without .zip)"
+        required: true
+        default: "mock_storage"
+      size_value:
+        description: "Desired unzipped size number"
+        required: true
+        default: "64"
+      size_unit:
+        description: "Size unit (B, KB, MB, GB)"
+        required: true
+        default: "MB"
+      retention_days:
+        description: "Artifact retention days (1-90)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate compressed archive via streaming
+        shell: bash
+        env:
+          FILE_NAME: ${{ inputs.file_name }}
+          SIZE_VALUE: ${{ inputs.size_value }}
+          SIZE_UNIT: ${{ inputs.size_unit }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          import re
+          import zipfile
+
+          UNITS = {
+              "B": 1,
+              "KB": 1024,
+              "MB": 1024 ** 2,
+              "GB": 1024 ** 3,
+          }
+
+          raw_name = os.environ.get("FILE_NAME", "mock_storage").strip()
+          safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", raw_name) or "mock_storage"
+          unit = os.environ.get("SIZE_UNIT", "MB").strip().upper()
+          value = float(os.environ.get("SIZE_VALUE", "0"))
+
+          if unit not in UNITS:
+              raise SystemExit(
+                  f"Unsupported unit '{unit}' for a GitHub runner. Use B, KB, MB, or GB (TB/PB exceed runner disk)."
+              )
+          if value <= 0:
+              raise SystemExit("size_value must be greater than 0.")
+
+          total_bytes = int(round(value * UNITS[unit]))
+          # Guard against filling the ephemeral runner disk (adjust if needed)
+          max_unzipped_bytes = 25 * 1024 ** 3  # 25 GiB safety cap
+          if total_bytes > max_unzipped_bytes:
+              raise SystemExit(
+                  f"Requested {total_bytes} bytes exceeds the 25 GiB runner safety cap."
+              )
+
+          zip_path = f"{safe_name}.zip"
+          chunk_size = 16 * 1024 * 1024  # 16 MiB streaming buffer
+          zero_chunk = b"\x00" * chunk_size
+
+          with zipfile.ZipFile(
+              zip_path,
+              mode="w",
+              compression=zipfile.ZIP_DEFLATED,
+              compresslevel=9,
+          ) as zf:
+              zinfo = zipfile.ZipInfo(filename=f"{safe_name}.txt")
+              zinfo.compress_type = zipfile.ZIP_DEFLATED
+              with zf.open(zinfo, mode="w") as entry:
+                  remaining = total_bytes
+                  while remaining > 0:
+                      step = chunk_size if remaining > chunk_size else remaining
+                      entry.write(zero_chunk if step == chunk_size else (b"\x00" * step))
+                      remaining -= step
+
+          print(f"Created {zip_path} ({os.path.getsize(zip_path)} bytes compressed, {total_bytes} bytes uncompressed)")
+          EOF
+
+      - name: Upload generated ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.file_name }}-archive
+          path: "*.zip"
+          retention-days: ${{ inputs.retention_days }}
